@@ -56,6 +56,13 @@ describe('a request', () => {
     assert.ok(JSON.stringify(sent.Gemini).includes('"mime_type":"image/png"'));
   });
 
+  it('carries the temperature where the provider takes one, also when it is zero', async () => {
+    const sent = await bodies({ messages: [{ role: 'user', content: 'hi' }], options: { temperature: 0, topP: 0.5 } });
+    const own = ({ temperature, top_p }: Json) => [temperature, top_p];
+    assert.deepEqual([own(sent.DeepSeek!), own(sent.OpenRouter!), own(sent.Gemini?.generation_config as Json)], [[0, 0.5], [0, 0.5], [0, 0.5]]);
+    assert.deepEqual([own(sent.Claude!), own(sent.OpenAI!), own(sent.Grok!)], Array(3).fill([undefined, undefined]));
+  });
+
   it('tells each provider how long to think in its own words', async () => {
     const messages: ChatMessage[] = [{ role: 'user', content: 'hi' }];
     const asked = async (thinking?: 'low') => Object.fromEntries(await Promise.all(SUBJECTS.map(async ({ name, format, open }) => {
@@ -319,7 +326,7 @@ it('two turns with the same words and other calls are kept apart', () => {
 });
 
 it('the memory of turns forgets the ones nobody uses first', () => {
-  const memory = new TurnMemory<string>(2);
+  const memory = new TurnMemory<string>({ limit: 2 });
   const turn = (content: string): ChatMessage[] => [{ role: 'user', content }];
   memory.save(turn('a'), 'a');
   memory.save(turn('b'), 'b');

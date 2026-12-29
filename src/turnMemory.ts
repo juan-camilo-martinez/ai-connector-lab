@@ -10,13 +10,19 @@ import type { ChatMessage } from '@tensorpass/aiconnect';
 export class TurnMemory<Kept> {
   readonly #turns = new Map<string, Kept>();
   readonly #limit: number;
+  readonly #ids: boolean;
 
-  constructor(limit = 2000) {
+  /**
+   * AI Connect gives new ids to the calls that a provider numbered twice or not at all. What was kept with the old ids
+   * inside must not go back then, so a memory looks at the ids unless `ids` says that what it keeps holds none.
+   */
+  constructor({ limit = 2000, ids = true }: { limit?: number; ids?: boolean } = {}) {
     this.#limit = limit;
+    this.#ids = ids;
   }
 
   save(conversation: ChatMessage[], kept: Kept): void {
-    this.#put(turnKeys(conversation).at(-1) ?? '', kept);
+    this.#put(turnKeys(conversation, this.#ids).at(-1) ?? '', kept);
     const oldest = this.#turns.keys().next();
     if (this.#turns.size > this.#limit && !oldest.done) {
       this.#turns.delete(oldest.value);
@@ -25,7 +31,7 @@ export class TurnMemory<Kept> {
 
   /** What was kept of each message of a conversation, in its place. */
   findAll(conversation: ChatMessage[]): (Kept | undefined)[] {
-    return turnKeys(conversation).map((key) => {
+    return turnKeys(conversation, this.#ids).map((key) => {
       const kept = this.#turns.get(key);
       if (kept !== undefined) {
         // A turn still in use is the last to be forgotten.
@@ -42,13 +48,13 @@ export class TurnMemory<Kept> {
 }
 
 /** A key for each message that stands for it and all before it. The instructions are left out: a site may renew them. */
-function turnKeys(conversation: ChatMessage[]): string[] {
+function turnKeys(conversation: ChatMessage[], ids: boolean): string[] {
   let key = '';
   return conversation.map((message) => {
     if (message.role !== 'system') {
       const calls = message.role === 'assistant' ? message.toolCalls ?? [] : [];
-      const id = message.role === 'tool' ? message.toolCallId : '';
-      const said = JSON.stringify([message.role, message.content, id, calls.map((call) => [call.id, call.name, call.arguments])]);
+      const id = ids && message.role === 'tool' ? message.toolCallId : '';
+      const said = JSON.stringify([message.role, message.content, id, calls.map((call) => [ids && call.id, call.name, call.arguments])]);
       key = createHash('sha256').update(key).update(said).digest('base64');
     }
     return key;

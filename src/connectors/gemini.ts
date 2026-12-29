@@ -18,6 +18,9 @@ const STATUS: Record<string, number> = {
 // The codes of an answer that a policy blocked.
 const BLOCKED = new Set(['safety', 'recitation', 'language', 'prohibited_content', 'spii', 'blocklist', 'content_blocked']);
 
+// A free account lists models it may not use: their limit is zero, so waiting does not help.
+const NO_QUOTA = /\blimit: 0\b/i;
+
 const FINISH: Record<string, FinishReason> = {
   completed: 'stop', requires_action: 'toolCalls', incomplete: 'length', budget_exceeded: 'length', requires_continuation: 'length',
 };
@@ -35,6 +38,7 @@ export function geminiWire(): Wire {
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     path: '/interactions',
     headers: (credential) => ({ 'x-goog-api-key': credential }),
+    codeOf: (status, message) => (status === 429 && NO_QUOTA.test(message) ? 'model_not_found' : undefined),
     open(request, model, thinking) {
       const { options, tools } = request;
       const format = options?.responseFormat;
@@ -42,6 +46,8 @@ export function geminiWire(): Wire {
       const config = {
         ...(thinking && { thinking_level: thinking }),
         ...(options?.maxTokens && { max_output_tokens: options.maxTokens }),
+        ...(options?.temperature !== undefined && { temperature: options.temperature }),
+        ...(options?.topP !== undefined && { top_p: options.topP }),
         ...(options?.stop?.length && { stop_sequences: options.stop }),
         ...(tools?.length && options?.toolChoice && { tool_choice: toolChoiceOf(options.toolChoice) }),
       };

@@ -426,6 +426,154 @@ describe('when a model fails, the router', () => {
   })));
 });
 
+describe('the router, in the cases a second review found', () => {
+  /** An OpenRouter account whose answers the test writes. `answer` gives a text, a refusal or the body of a stream. */
+  const scripted = (models: () => Json[] | number, answer: (body: Json) => string | [number, string] | { stream: string }) => ACCOUNTS.openrouter({
+    credential: () => KEY, baseUrl: 'http://unused.test',
+    fetch: async (url, init) => {
+      if (url.endsWith('/models/user')) {
+        const data = models();
+        return typeof data === 'number' ? new Response('', { status: data }) : Response.json({ data });
+      }
+      const given = answer(JSON.parse(String(init.body)) as Json);
+      if (Array.isArray(given)) {
+        return Response.json({ error: { message: given[1] } }, { status: given[0] });
+      }
+      return new Response(typeof given === 'string'
+        ? `data: ${JSON.stringify({ choices: [{ delta: { content: given }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n` : given.stream);
+    },
+  });
+  const model = (id: string, intelligence: number, more: Partial<Parameters<typeof catalogueEntry>[1]> = {}) => (
+    catalogueEntry(id, { price: [intelligence / 10, intelligence / 10], intelligence, ...more }));
+
+  it('leaves no failure behind when the visitor stopped before the list failed', async () => {
+    const unhandled: unknown[] = [];
+    const note = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', note);
+    try {
+      const router = new Router({ accounts: [scripted(() => 500, () => 'no')] });
+      await assert.rejects(router.chat({ messages: ASK, signal: AbortSignal.abort() }), { name: 'AbortError' });
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off('unhandledRejection', note);
+    }
+  });
+
+  it('keeps the levels of a model after a refusal they did not cause', async () => {
+    const levels: unknown[] = [];
+    const account = scripted(() => [model('a/only', 40, { levels: ['low', 'high'] })], (body) => {
+      levels.push(body.reasoning_effort);
+      return JSON.stringify(body.messages).includes('broken') ? [400, 'The reasoning_content must be passed back'] : 'ok';
+    });
+    const router = new Router({ accounts: [account], judge: judged('high') });
+    await assert.rejects(answerOf(router, [{ role: 'user', content: 'broken' }]), (error) => failureCodeOf(error) === 'provider_refused');
+    assert.equal(await answerOf(router), 'ok');
+    assert.deepEqual(levels, ['high', undefined, 'high']);
+  });
+
+  it('lets the provider say whether a conversation is too long for every model', async () => {
+    const long: ChatMessage[] = [{ role: 'user', content: 'word '.repeat(80_000) }];
+    const fits = new Router({ accounts: [scripted(() => [model('a/only', 40, { context: 128_000 })], () => 'it fits')] });
+    assert.equal(await answerOf(fits, long), 'it fits');
+    const refuses = new Router({ accounts: [scripted(() => [model('a/only', 40, { context: 128_000 })], () => [400, 'maximum context length is 128000'])] });
+    await assert.rejects(answerOf(refuses, long), (error) => failureCodeOf(error) === 'conversation_too_long');
+  });
+
+  it('never leaves the strong model for a much weaker one because it is down, also after a conversation too long', async () => {
+    const asked: unknown[] = [];
+    const account = scripted(
+      () => [model('a/down', 60, { context: 1e6 }), model('a/short', 55, { context: 64_000 }), model('a/weak', 20, { context: 1e6 })],
+      (body) => {
+        asked.push(body.model);
+        return body.model === 'a/down' ? [503, 'down'] : body.model === 'a/short' ? [400, 'maximum context length is 64000'] : 'weak';
+      },
+    );
+    await assert.rejects(answerOf(new Router({ accounts: [account], judge: judged('high', 1, 1) })), (error) => failureCodeOf(error) === 'provider_down');
+    assert.deepEqual(asked, ['a/down', 'a/short']);
+  });
+
+  it('asks a model that is down once, though another chat reads the lists meanwhile', async () => {
+    const asked: unknown[] = [];
+    const account = scripted(() => [model('a/big', 60), model('a/mid', 50), model('a/small', 30)], (body) => {
+      asked.push(body.model);
+      return body.model === 'a/big' ? [503, 'down'] : 'ok';
+    });
+    let router: Router;
+    const judge: Judge = async () => { await router.detect(); return { effort: 'high', confidence: 1, stakes: 0 }; };
+    router = new Router({ accounts: [account], judge });
+    assert.equal(await answerOf(router), 'ok');
+    assert.deepEqual(asked, ['a/big', 'a/mid']);
+  });
+
+  it('does not wait for a slow judge: the strong model answers', async () => {
+    const reasons: string[] = [];
+    const account = scripted(() => [model('a/big', 60), model('a/small', 30)], (body) => String(body.model));
+    const stuck: Judge = () => new Promise(() => undefined);
+    const router = new Router({ accounts: [account], judge: stuck, judgeMs: 20, onDecision: ({ reason }) => { reasons.push(reason); } });
+    assert.equal(await answerOf(router), 'a/big');
+    assert.deepEqual(reasons, ['the message could not be judged']);
+  });
+
+  it('leaves out a Gemini model that a free account lists with no quota', async () => {
+    const asked: unknown[] = [];
+    const account = ACCOUNTS.google({
+      credential: () => KEY, baseUrl: 'http://unused.test',
+      fetch: async (url, init) => {
+        if (url.includes('/models')) {
+          return Response.json({ models: ['gemini-a', 'gemini-b'].map((id) => ({ name: `models/${id}`, supportedGenerationMethods: ['generateContent'] })) });
+        }
+        const { model: id } = JSON.parse(String(init.body)) as Json;
+        asked.push(id);
+        // What the API answered on 29 December 2026.
+        return id === 'gemini-a'
+          ? Response.json({ error: { code: 'too_many_requests', message: 'Rate limit exceeded for model gemini-a (limit: 0 input tokens per minute on Free Tier). Please upgrade your tier.' } }, { status: 429 })
+          : Response.json({ error: { code: 'service_unavailable', message: 'high demand' } }, { status: 503 });
+      },
+    });
+    const router = new Router({ accounts: [account], preferences: { models: { strong: 'gemini-a' } }, judge: judged('high') });
+    // The visitor hears of the model that is down, and the next message no longer asks for the one without quota.
+    await assert.rejects(answerOf(router), (error) => failureCodeOf(error) === 'provider_down');
+    await assert.rejects(answerOf(router), (error) => failureCodeOf(error) === 'provider_down');
+    assert.deepEqual(asked, ['gemini-a', 'gemini-b', 'gemini-b']);
+  });
+
+  it('leaves a retired model alone though the list fails afterwards', async () => {
+    const asked: unknown[] = [];
+    let reads = 0;
+    const account = scripted(() => { reads += 1; return reads > 1 ? 500 : [model('a/gone', 60), model('a/mid', 50)]; }, (body) => {
+      asked.push(body.model);
+      return body.model === 'a/gone' ? [404, 'no such model'] : 'ok';
+    });
+    const router = new Router({ accounts: [account], judge: judged('high') });
+    for (let message = 0; message < 3; message += 1) {
+      assert.equal(await answerOf(router), 'ok');
+    }
+    assert.deepEqual(asked, ['a/gone', 'a/mid', 'a/mid', 'a/mid']);
+  });
+
+  for (const [ids, name] of [[['call_0', 'call_0'], 'repeats'], [['', ''], 'leaves out']] as const) {
+    it(`keeps the model and its reasoning through the tools when the provider ${name} the ids of its calls`, async () => {
+      const sent: Json[] = [];
+      const account = scripted(() => [model('a/big', 60), model('a/small', 30)], (body) => {
+        const step = sent.push(body) - 1;
+        return step === ids.length ? 'done' : { stream: `data: ${JSON.stringify({ choices: [{
+          delta: { reasoning_details: [{ index: 0, type: 'reasoning.text', text: `step ${step}` }], tool_calls: [{ index: 0, ...(ids[step] && { id: ids[step] }), function: { name: 'get_price', arguments: '{}' } }] },
+          finish_reason: 'tool_calls',
+        }] })}\n\ndata: [DONE]\n\n` };
+      });
+      const tools: ToolSource = {
+        listTools: async () => [{ name: 'get_price', description: 'A price.', annotations: { readOnlyHint: true }, inputSchema: { type: 'object', properties: {} } }],
+        callTool: async () => '3 €',
+      };
+      await runConversation({ session: new Router({ accounts: [account], judge: judged('trivial') }), messages: ASK, tools });
+      assert.deepEqual(sent.map(({ model: id }) => id), ['a/small', 'a/small', 'a/small']);
+      const returned = JSON.stringify(sent[2]);
+      assert.ok(returned.includes('step 0') && returned.includes('step 1'), 'the reasoning did not go back');
+    });
+  }
+});
+
 describe('inside AI Connect', () => {
   const tools: ToolSource = {
     listTools: async () => [{ name: 'get_price', description: 'A price.', annotations: { readOnlyHint: true }, inputSchema: { type: 'object', properties: {} } }],

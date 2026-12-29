@@ -7,7 +7,7 @@ import type { Thinking } from '../connector.ts';
 import { textOf } from '../messages.ts';
 import { TurnMemory } from '../turnMemory.ts';
 import { UNSURE, modelJudge, roleFor } from './judge.ts';
-import type { Assessment, Judge } from './judge.ts';
+import type { Judge } from './judge.ts';
 import { ROLES, ladderOf, thinkingOf } from './roles.ts';
 import type { Basis, Ladder, Needs, Preferences, Role } from './roles.ts';
 
@@ -34,6 +34,8 @@ export interface RouterOptions {
   catalogue?: Catalogue;
   /** Judges each message. By default the account's own fast model does. */
   judge?: Judge;
+  /** How long a message waits for its judge, 10 seconds by default. Then it goes to the strong model. */
+  judgeMs?: number;
   preferences?: Preferences;
   onDecision?: (decision: Decision) => void;
   /** How long the list of an account's models holds. */
@@ -43,6 +45,7 @@ export interface RouterOptions {
 const HOUR = 3_600_000;
 // An account whose list failed is asked again soon.
 const RETRY = 60_000;
+const JUDGE_MS = 10_000;
 const CHARACTERS_PER_TOKEN = 3;
 const NO_NEEDS: Needs = { tools: false, schema: false, images: false, tokens: 0 };
 
@@ -63,7 +66,7 @@ export class Router implements ProviderSession {
   readonly model = 'auto';
   readonly #options: RouterOptions;
   // The model that asked for tools reads their results: only it can use its signed reasoning.
-  readonly #turns = new TurnMemory<{ model: AccountModel; role: Role }>();
+  readonly #turns = new TurnMemory<{ model: AccountModel; role: Role }>({ ids: false });
   #models: AccountModel[] = [];
   // The models a provider lists and then says it does not have, until when they are left alone.
   #retired: { id: string; account: Account; until: number }[] = [];
@@ -80,7 +83,7 @@ export class Router implements ProviderSession {
   async detect(): Promise<AccountModel[]> {
     this.#reading ??= this.#read().finally(() => { this.#reading = null; });
     await this.#reading;
-    return this.#models;
+    return this.#offered();
   }
 
   /** The model of each role, for a request with the given needs. */
@@ -89,15 +92,20 @@ export class Router implements ProviderSession {
   }
 
   async chat(request: ChatRequest): Promise<ChatResponse> {
-    const needs = needsOf(request);
-    let ladder = await this.ladder(needs, request.signal);
+    let needs = needsOf(request);
+    let left = await orStop(this.#current(), request.signal);
+    let ladder = ladderOf(left, needs, this.#options.preferences);
+    if (!ladder) {
+      // The length is an estimate. Where it rules every model out, the provider says whether the conversation fits.
+      needs = { ...needs, tokens: 0 };
+      ladder = ladderOf(left, needs, this.#options.preferences);
+    }
     if (!ladder) {
       throw new WalletRequestError('No model of the connected accounts can answer this request', 404, undefined, 'model_unavailable');
     }
     const { role, reason, first } = await this.#choose(request, ladder);
     const skipped: Decision['skipped'] = [];
     const tried = new Set<AccountModel>();
-    let left = this.#models;
     let failure: unknown;
     for (let model: AccountModel | undefined = first; model; model = nextOf(ladder, role, tried)) {
       const { id, account, contextTokens } = model;
@@ -106,10 +114,11 @@ export class Router implements ProviderSession {
       let shown = false;
       const level = thinkingOf(ladder, model, role);
       try {
-        const response = await this.#open(model, level).chat({
+        const session = this.#open(model, level);
+        const response = await session.chat({
           ...request,
           onStart: (start) => {
-            const thinking = this.#takes(model, level);
+            const thinking = session.thinking();
             this.#options.onDecision?.({
               model: id, providerId: account.providerId, role, reason, basis, ...(thinking && { thinking }), skipped: [...skipped],
             });
@@ -128,13 +137,16 @@ export class Router implements ProviderSession {
         if (shown || !code || ![...MODEL_FAILURES, ...ACCOUNT_FAILURES].includes(code)) {
           throw error;
         }
-        failure ??= error;
+        // A model the account does not have says less to the visitor than what stopped the others.
+        if (!failure || failureCodeOf(failure) === 'model_unavailable') {
+          failure = error;
+        }
         skipped.push({ model: id, code });
         // What fails for good leaves, and the roles are given again among the models that stay.
         if (ACCOUNT_FAILURES.includes(code)) {
           left = left.filter((other) => other.account !== account);
         } else if (code === 'conversation_too_long') {
-          left = left.filter((other) => !tried.has(other) && (other.contextTokens ?? Infinity) > (contextTokens ?? 0));
+          left = left.filter((other) => other !== model && (other.contextTokens ?? Infinity) > (contextTokens ?? 0));
         } else if (code === 'model_unavailable') {
           left = left.filter((other) => other.id !== id || other.account !== account);
           this.#retire(id, account);
@@ -149,28 +161,33 @@ export class Router implements ProviderSession {
   }
 
   /** A session that thinks at a level, or as its provider decides where the model turns out not to take it. */
-  #open(model: AccountModel, level: Thinking | undefined): ProviderSession {
-    const { id, account } = model;
+  #open({ id, account }: AccountModel, level: Thinking | undefined): ProviderSession & { thinking(): Thinking | undefined } {
+    let thinking = this.#untold.get(account)?.has(id) ? undefined : level;
     return {
+      thinking: () => thinking,
       providerId: account.providerId,
       model: id,
       chat: async (request) => {
-        const thinking = this.#takes(model, level);
         try {
           return await account.open(id, thinking).chat(request);
         } catch (error) {
           if (!thinking || !refusesLevel(error)) {
             throw error;
           }
+          thinking = undefined;
+          const response = await account.open(id).chat(request);
+          // The same request went through without the level, so the level was what the model refused.
           this.#untold.set(account, (this.#untold.get(account) ?? new Set()).add(id));
-          return account.open(id).chat(request);
+          return response;
         }
       },
     };
   }
 
-  #takes({ id, account }: AccountModel, level: Thinking | undefined): Thinking | undefined {
-    return this.#untold.get(account)?.has(id) ? undefined : level;
+  #offered(): AccountModel[] {
+    const now = Date.now();
+    this.#retired = this.#retired.filter(({ until }) => until > now);
+    return this.#models.filter(({ id, account }) => !this.#retired.some((gone) => gone.id === id && gone.account === account));
   }
 
   #retire(id: string, account: Account): void {
@@ -202,15 +219,16 @@ export class Router implements ProviderSession {
       return { role: 'strong', reason: 'one model suits everything here', first: ladder.roles.strong };
     }
     const judge = this.#options.judge ?? await this.#ownJudge();
-    let assessment: Assessment;
+    const late = AbortSignal.timeout(this.#options.judgeMs ?? JUDGE_MS);
+    const limit = signal ? AbortSignal.any([signal, late]) : late;
     try {
-      assessment = await judge({ message: last ? textOf(last.content) : '', before: asked ? textOf(asked.content) : '' }, signal);
+      const turn = { message: last ? textOf(last.content) : '', before: asked ? textOf(asked.content) : '' };
+      const { role, reason } = roleFor(await orStop(Promise.resolve(judge(turn, limit)), limit));
+      return { role, reason, first: ladder.roles[role] };
     } catch {
       signal?.throwIfAborted();
-      assessment = UNSURE;
+      return { role: 'strong', reason: 'the message could not be judged', first: strong };
     }
-    const { role, reason } = roleFor(assessment);
-    return { role, reason, first: ladder.roles[role] };
   }
 
   async #ownJudge(): Promise<Judge> {
@@ -220,14 +238,15 @@ export class Router implements ProviderSession {
 
   async #current(): Promise<AccountModel[]> {
     if (Date.now() - this.#readAt < this.#refreshMs) {
-      return this.#models;
+      return this.#offered();
     }
     try {
       return await this.detect();
     } catch (error) {
       // An older list still names models that very likely answer.
-      if (this.#models.length) {
-        return this.#models;
+      const offered = this.#offered();
+      if (offered.length) {
+        return offered;
       }
       throw error;
     }
@@ -236,13 +255,10 @@ export class Router implements ProviderSession {
   async #read(): Promise<void> {
     const { accounts, catalogue } = this.#options;
     const lists = await Promise.allSettled(accounts.map((account) => account.models(catalogue)));
-    const now = Date.now();
-    this.#retired = this.#retired.filter(({ until }) => until > now);
     const read = lists.flatMap((list, at) => {
       const account = accounts[at]!;
       if (list.status === 'fulfilled') {
-        return list.value.filter(({ id }) => !this.#retired.some((gone) => gone.id === id && gone.account === account))
-          .map((model) => ({ ...model, account }));
+        return list.value.map((model) => ({ ...model, account }));
       }
       // A list that failed to arrive says nothing of the models. An account that is closed has none.
       const closed = ACCOUNT_FAILURES.some((code) => code === failureCodeOf(list.reason));
@@ -253,7 +269,7 @@ export class Router implements ProviderSession {
       throw refused.reason;
     }
     this.#models = read;
-    this.#readAt = refused ? now - Math.max(0, this.#refreshMs - RETRY) : now;
+    this.#readAt = Date.now() - (refused ? Math.max(0, this.#refreshMs - RETRY) : 0);
   }
 }
 
@@ -273,6 +289,8 @@ async function orStop<T>(work: Promise<T>, signal: AbortSignal | undefined): Pro
   if (!signal) {
     return work;
   }
+  // A stop leaves the work behind, and a failure it ends with is nobody's.
+  work.catch(() => undefined);
   let stop = (): void => undefined;
   const stopped = new Promise<never>((_, reject) => {
     stop = () => { reject(signal.reason); };

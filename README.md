@@ -42,6 +42,8 @@ A suite can be wrong too, so three things check this one:
 
 That last check found something on 29 December 2026. Gemini's reference documents a 401 with the code `authentication` for a key that is not valid. The API answered 400, inside a list, with the reason `API_KEY_INVALID` among the details. Grok also answers 400, and explains it only in words. A connector that goes by the status tells the visitor "the request was refused" instead of "check your key". The simulators now give the answers the real providers gave.
 
+A free Gemini account showed something else that day: it lists models it may not use. They answer 429 with a limit of zero, which reads as "wait" though waiting does not help. The connector reports such a model as unavailable, and the router leaves it out.
+
 ## The router
 
 ```ts
@@ -62,7 +64,7 @@ await runConversation({ session: router, messages, tools });
 
 Two rules cover the accounts where one model would get several roles:
 
-- Many models have no measure. Where no measured model is only for the easy messages, the fast role goes to a cheaper unmeasured one of the same maker, at most a year older and no less than a fifth of the price. It never judges the messages, and never gets one with something at stake.
+- Many models have no measure. Where no measured model is only for the easy messages, the fast role goes to a cheaper unmeasured one of the same maker, at most a year older and no less than a fifth of the price. It never judges the messages, and gets none with something at stake while a measured model can answer.
 - A model that keeps several roles thinks less for the easy messages and more for the hard ones, at the levels its provider accepts. If the provider refuses the level, the model answers without it.
 
 With every model published on 29 December 2026, `npm run published` gives these roles:
@@ -75,7 +77,7 @@ With every model published on 29 December 2026, `npm run published` gives these 
 | Grok | grok-4.3 (not measured) | grok-4.7, medium thinking | grok-4.7, high thinking |
 | DeepSeek | deepseek-v4.1-flash-1214, low thinking | the same, as DeepSeek decides | the same, high thinking |
 
-**It decides.** A judge rates the effort of each message and what is at stake. The judge never names a model. Code does: anything with something at stake, and anything the judge is unsure of, goes to the strong model. A bare "yes" is judged with the answer it replies to.
+**It decides.** A judge rates the effort of each message and what is at stake. The judge never names a model. Code does: anything with something at stake, and anything the judge is unsure of, goes to the strong model. So does a message whose judge fails or takes more than 10 seconds. A bare "yes" is judged with the answer it replies to.
 
 **It recovers.** If a model is down or gone before the visitor reads anything, another one answers: a stronger one first. A request that needs the strong model does not go to one below 80 % of it because of an outage; the failure is reported. A conversation that is too long goes to a model with more room. A request that a provider refuses, for its policy for example, is never tried elsewhere. After the first word nobody answers twice. The model that asked for a tool is the one that reads its result.
 
@@ -94,11 +96,13 @@ Read these figures with care. An AI model wrote the messages and their labels, w
 
 ## What it does not do yet
 
-- No answer of a real model has gone through these connectors. Only the refused keys reached the real providers. With a key and a model set, `npm run live` also checks an answer, a tool call and a schema.
+- Only the Gemini connector has carried answers of real models: on 29 December 2026, two models of a free account streamed an answer, called a tool and read its result, and followed a schema. The other five have reached the real providers only with a key that is not valid. With a key and a model set, `npm run live` also checks an answer, a tool call and a schema.
 - Nobody has compared the answers of the unmeasured models, or of the levels of thinking, with the ones they replace. The rules above are a judgement, not a result.
 - Except for the refused key, the simulated refusals follow each provider's documentation, not a recording.
 - A subscription, such as a ChatGPT or Claude plan, gives no list of models to an outside app. The router needs an API key, or a wallet that shares the list.
-- The memory of signed reasoning lives in the session. After a reload the conversation is rebuilt without it, which DeepSeek may refuse when the conversation used tools.
+- The memory of signed reasoning lives in the session. After a reload, or when a site trims or edits the older messages, the conversation is rebuilt without it, which DeepSeek may refuse when the conversation used tools.
+- `temperature` and `topP` reach Gemini, DeepSeek and OpenRouter, and are left out for Claude, OpenAI and Grok. `stop` is left out for OpenAI and Grok.
+- Where one model has several roles, judging each message adds a short request before the answer.
 - Files, and images inside tool results, are refused with a clear error.
 - Keys belong in a server or in a wallet, never in a web page.
 

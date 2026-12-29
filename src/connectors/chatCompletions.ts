@@ -46,7 +46,7 @@ export const openRouterSession = (options: ConnectorOptions): ProviderSession =>
 export const deepSeekSession = (options: ConnectorOptions): ProviderSession => chatCompletionsSession(DEEPSEEK, options);
 
 export function chatWire(dialect: Dialect): Wire {
-  const memory = new TurnMemory<Reasoning>();
+  const memory = new TurnMemory<Reasoning>({ ids: false });
   return {
     ...dialect,
     path: '/chat/completions',
@@ -63,6 +63,8 @@ export function chatWire(dialect: Dialect): Wire {
         messages: [...(system ? [{ role: 'system', content: system }] : []), ...messagesOf(request, memory)],
         ...(thinking && { reasoning_effort: thinking }),
         ...(options?.maxTokens && { max_tokens: options.maxTokens }),
+        ...(options?.temperature !== undefined && { temperature: options.temperature }),
+        ...(options?.topP !== undefined && { top_p: options.topP }),
         ...(options?.stop?.length && { stop: options.stop }),
         ...(tools?.length && {
           tools: tools.map(({ name, description, inputSchema }) => (
